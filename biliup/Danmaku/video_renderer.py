@@ -60,14 +60,18 @@ class DanmakuVideoRenderer:
                video_file: str,
                ass_file: str,
                output_file: str = None,
+               input_args: Optional[List[str]] = None,
                **kwargs) -> str:
         """
         将弹幕渲染到视频
 
         Args:
-            video_file: 输入视频文件路径
+            video_file: 输入视频文件路径（当 input_args 提供时仅作占位/日志用）
             ass_file: ASS 字幕文件路径
             output_file: 输出文件路径，默认为视频文件名加上 _danmaku 后缀
+            input_args: 自定义 ffmpeg 输入参数(如 concat demuxer 流式直连)。
+                        提供时替代默认的 ['-i', video_file]，用于跳过中间合并落盘。
+                        例: ['-f','concat','-safe','0','-i','list.txt']
             **kwargs: 其他参数
                 - video_codec: 视频编码器（默认根据 use_gpu 决定）
                 - audio_codec: 音频编码器（默认 copy）
@@ -79,7 +83,7 @@ class DanmakuVideoRenderer:
         Returns:
             输出文件路径
         """
-        if not os.path.exists(video_file):
+        if not input_args and (video_file is None or not os.path.exists(video_file)):
             logger.error(f'视频文件不存在: {video_file}')
             return None
 
@@ -92,7 +96,7 @@ class DanmakuVideoRenderer:
             output_file = str(video_path.parent / f"{video_path.stem}_danmaku{video_path.suffix}")
 
         # 构建 FFmpeg 命令
-        cmd = self._build_ffmpeg_cmd(video_file, ass_file, output_file, kwargs)
+        cmd = self._build_ffmpeg_cmd(video_file, ass_file, output_file, kwargs, input_args)
 
         try:
             logger.info(f'开始渲染弹幕视频: {output_file}')
@@ -118,21 +122,42 @@ class DanmakuVideoRenderer:
             logger.exception(f'渲染弹幕视频失败: {e}')
             return None
 
+    @staticmethod
+    def _escape_filter_path(path: str) -> str:
+        """把文件路径转成 ffmpeg 滤镜参数安全形式。
+
+        滤镜图语法里 '\' 转义、':' 分隔选项，Windows 绝对路径(E:\\a\\b.ass)必须：
+        反斜杠→正斜杠(ffmpeg 在 Windows 同样接受)，再对盘符冒号转义为 \\:。
+        """
+        p = path.replace('\\', '/')
+        # 盘符冒号(如 E:)是路径里唯一不该被当选项分隔符的冒号，转义之；其余 / 形式无冒号。
+        if len(p) >= 2 and p[1] == ':':
+            p = p[0] + '\\:' + p[2:]
+        return p
+
     def _build_ffmpeg_cmd(self,
                          video_file: str,
                          ass_file: str,
                          output_file: str,
-                         kwargs: Dict[str, Any]) -> list:
+                         kwargs: Dict[str, Any],
+                         input_args: Optional[List[str]] = None) -> list:
         """构建 FFmpeg 命令"""
         cmd = [self.ffmpeg_path, '-y']  # -y 表示覆盖输出文件
 
         # 输入视频
-        cmd.extend(['-i', video_file])
+        # ponytail: input_args 提供时用于流式直连(如 concat demuxer)，跳过中间合并落盘。
+        if input_args:
+            cmd.extend(input_args)
+        else:
+            cmd.extend(['-i', video_file])
 
         # 视频滤镜：添加 ASS 字幕
-        # 使用双引号包裹字幕文件路径，处理可能包含空格的路径
-        ass_filter = f"ass='{ass_file}'"
-        cmd.extend(['-vf', ass_filter])
+        # ponytail: ffmpeg 滤镜参数里 '\' 是转义符、':' 是选项分隔符。Windows 绝对路径
+        #   E:\a\b.ass 直接拼进 ass= 会被解析器吃掉反斜杠、盘符冒号截断路径，残余串被
+        #   误判为 original_size(期望 WxH) → "Unable to parse original_size ... Invalid argument"。
+        #   修法: 反斜杠转正斜杠(ffmpeg 在 Windows 也接受 /)，盘符冒号转义为 \:，再用 '...' 包裹。
+        ass_for_filter = self._escape_filter_path(ass_file)
+        cmd.extend(['-vf', f"ass='{ass_for_filter}'"])
 
         # 视频编码器
         video_codec = kwargs.get('video_codec')
@@ -144,6 +169,8 @@ class DanmakuVideoRenderer:
             cmd.extend(['-c:v', 'libx264'])
 
         # 音频编码器（默认直接复制）
+        # ponytail: B站要求 AAC。源录音常为非AAC(如4kbps杂讯轨)，copy 会导致转码失败，
+        # 故调用方显式传 audio_codec='aac' + audio_bitrate 走重编码。
         audio_codec = kwargs.get('audio_codec', 'copy')
         cmd.extend(['-c:a', audio_codec])
 
@@ -156,6 +183,11 @@ class DanmakuVideoRenderer:
         audio_bitrate = kwargs.get('audio_bitrate')
         if audio_bitrate:
             cmd.extend(['-b:a', str(audio_bitrate)])
+
+        # 音频采样率：B站规格 44100Hz。源常为 48000Hz(非标)，重编码时归一到 44100。
+        # ponytail: 仅在音频实际重编码(非copy)时生效，copy 时 -ar 被忽略。
+        if str(audio_codec).lower() != 'copy':
+            cmd.extend(['-ar', '44100'])
 
         # 编码预设
         # ⚠️ NVENC(GPU) 不认 x264 的预设名(ultrafast/faster/medium...)，必须映射到 nvenc 的
@@ -173,9 +205,12 @@ class DanmakuVideoRenderer:
         if crf and not self.use_gpu:
             cmd.extend(['-crf', str(crf)])
 
-        # GPU 编码器特定参数
-        if self.use_gpu:
-            cmd.extend(['-pix_fmt', 'yuv420p'])
+        # 像素格式：B站要求 yuv420p 8bit。GPU/CPU 都显式指定，避免高位深导致兼容性转码画质崩。
+        cmd.extend(['-pix_fmt', 'yuv420p'])
+
+        # faststart：moov 前置到 mdat 之前，B站/网页播放器秒开，避免"无faststart缓冲慢"。
+        # ponytail: MP4 才有意义；对 MKV 等容器 ffmpeg 忽略之，无害。
+        cmd.extend(['-movflags', '+faststart'])
 
         # 输出文件
         cmd.append(output_file)
@@ -358,15 +393,17 @@ def render_danmaku_video(video_file: str,
                         danmaku_file: str,
                         output_file: str = None,
                         use_gpu: bool = False,
+                        input_args: List[str] = None,
                         **kwargs) -> str:
     """
     将弹幕文件渲染到视频
 
     Args:
-        video_file: 输入视频文件路径
+        video_file: 输入视频文件路径（input_args 提供时仅占位）
         danmaku_file: 弹幕文件路径（XML 或 JSON，会自动转换为 ASS）
         output_file: 输出文件路径
         use_gpu: 是否使用 GPU 加速
+        input_args: 自定义 ffmpeg 输入参数(流式直连，如 concat demuxer)，见 render()
         **kwargs: 其他参数
 
     Returns:
@@ -389,4 +426,4 @@ def render_danmaku_video(video_file: str,
 
     # 渲染视频
     renderer = DanmakuVideoRenderer(use_gpu=use_gpu)
-    return renderer.render(video_file, ass_file, output_file, **kwargs)
+    return renderer.render(video_file, ass_file, output_file, input_args=input_args, **kwargs)
