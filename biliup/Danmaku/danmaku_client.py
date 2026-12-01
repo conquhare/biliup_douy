@@ -138,7 +138,12 @@ class BaseDanmakuClient(ABC):
         self.MAX_RECV_ERRORS = 10
         self.RECV_ERROR_BACKOFF_BASE = 1.0
         self.RECV_ERROR_BACKOFF_MAX = 30.0
-        self.MAX_CONNECT_ERRORS = 10
+        # ⚠️ 连接建立失败不再"连续 N 次即永久放弃该场"。实测(2026-11-16 偷心九月天)
+        # 中途网络抖动 >2.5min 就会触发旧上限把整场弹幕废掉。改为：退避封顶后**持续重试**
+        # 直至录制结束(_running=False)，只有 stop() 能终止。MAX_CONNECT_ERRORS 仅作日志
+        # 展示的计数口径保留，不再作为放弃阈值。
+        self.MAX_CONNECT_ERRORS = 10          # 仅用于日志展示（第 N/10 次）
+        self.CONNECT_ERROR_BACKOFF_MAX = 60.0  # 连接失败重试退避封顶(秒)，长退避持续重试
 
         import websockets
 
@@ -195,15 +200,15 @@ class BaseDanmakuClient(ABC):
                         logger.error(
                             f'[danmaku-diag] 握手异常(无 response): {type(e).__name__}: {e}')
                 connect_errors += 1
-                if connect_errors >= self.MAX_CONNECT_ERRORS:
-                    logger.error(
-                        f'弹幕连接连续 {connect_errors} 次建立失败，停止重连（最后错误: {e}）')
-                    break
-                backoff = min(self.RECV_ERROR_BACKOFF_MAX,
+                # ⚠️ 不再"连续 N 次即永久放弃该场"：退避封顶后持续重试直至录制结束。
+                # 只有 stop() 置 _running=False（上方 if not self._running: break）能终止，
+                # 避免中途网络抖动 >2.5min 把整场弹幕废掉（实测 2026-11-16 偷心九月天）。
+                backoff = min(self.CONNECT_ERROR_BACKOFF_MAX,
                               self.RECV_ERROR_BACKOFF_BASE * (2 ** (connect_errors - 1)))
-                logger.warning(
-                    f'弹幕连接建立失败（第 {connect_errors}/{self.MAX_CONNECT_ERRORS} 次，'
-                    f'{backoff:.1f}s 后重连）: {e}')
+                level = logger.error if connect_errors >= self.MAX_CONNECT_ERRORS else logger.warning
+                level(
+                    f'弹幕连接建立失败（第 {connect_errors} 次，超过 {self.MAX_CONNECT_ERRORS} 次后'
+                    f'转为 {backoff:.0f}s 长退避持续重试，不放弃本场；最后错误: {e}）')
                 await asyncio.sleep(backoff)
 
     async def _connect_once(self, websockets, ws_url, reg_datas, connect_kwargs):
