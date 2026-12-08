@@ -587,6 +587,12 @@ class BiliBili:
 
         # print("-----------")
         # print(upload_id, chunks, chunk_size, total_size)
+        # 上传起始日志。字段含义（B 站 upos 分片协议）：
+        #   upload_id  —— 本次上传会话 id，后续分片上传都挂在它下面
+        #   chunks     —— 总分片数 = ceil(total_size / chunk_size)
+        #   chunk_size —— 标准分片大小，B 站固定下发（如 10MB = 10485760 字节）
+        #   total_size —— 文件总字节数；末包 = total_size - (chunks-1)*chunk_size，
+        #                 必然 ≤ chunk_size，是零头、比标准分片小（正常现象）
         logger.info(
             f"{file_name} - upload_id: {upload_id}, chunks: {chunks}, chunk_size: {chunk_size}, total_size: {total_size}")
         n = 0
@@ -640,6 +646,10 @@ class BiliBili:
             # 缺这行会导致 UI 顶栏永久显示「↑ 上传中: xxx 0」。
             logger.info(f"上传完成 {file_name} （无有效分片，跳过投稿）")
             return None
+        # 上传统计日志。字段含义：
+        #   total_size —— 文件总字节数（应上传的量）
+        #   n          —— 实际累计写入的字节 = Σ各分片长度（n += len(chunk)），
+        #                 正常应 ≈ total_size；末包补零对齐后 n 可能略大于有效内容
         logger.info(f"{file_name} - total_size: {total_size}, n: {n}")
         cost = time.perf_counter() - start
         p = {
@@ -746,11 +756,18 @@ class BiliBili:
                         f"判定为无效尾巴分段，跳过上传")
                     break
                 if len(current_buffer) > 0:
-                    # 处理当前缓冲区中的最后一块数据
+                    # 处理当前缓冲区中的最后一块数据。
+                    # 分片上传按固定 chunk_size（如 10MB=10485760 字节）切片，
+                    # 但文件总大小一般不是 chunk_size 的整数倍 —— 最后一包是
+                    # 「总大小 − 前面所有整片」剩下的零头，必然小于一个整片。
+                    # B 站 upos 分片协议要求每片等长，故用 0x00 把末包补齐到
+                    # chunk_size 再上传；播放/转码按 total_size 截断，尾部填充
+                    # 的 0x00 不会进入有效内容，属正常现象、非数据错误。
                     padding_size = chunk_size - len(current_buffer)
                     if padding_size > 0:
                         current_buffer += b'\x00' * padding_size
-                        logger.info(f"最后一个包差了 {padding_size} 个字节")
+                        # 末包是文件零头，补 0x00 对齐到 chunk_size；播放按 total_size 截断
+                        logger.info(f"末包补零 {padding_size} 字节（约 {padding_size / 1024 / 1024:.1f}MB）")
                     yield bytes(current_buffer)
                     chunks_yielded += 1
                     remaining_chunks -= 1
