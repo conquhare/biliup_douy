@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import threading
 import time
+import traceback
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 from typing import AsyncGenerator, List, Callable, Optional
@@ -864,7 +865,19 @@ def _render_and_upload_danmaku_video(save_dir, output_prefix, stream_info, globa
         # ass/xml/json 体积小，保留以备复查/重压制。清理失败不影响流程。
         _cleanup_segment_videos(save_dir, seg_paths)
     except Exception as e:
-        logger.exception(f"[danmaku-video] 弹幕版视频上传失败: {e}")
+        # Nuitka 会把 try 块折叠成单帧，logger.exception 的 traceback 看不到真实抛点。
+        # 故显式打全堆栈 + 关键对象状态，定位 .description 之类 AttributeError 的真实来源。
+        logger.error(
+            "[danmaku-video] 弹幕版视频上传失败: %r (type=%s)\n%s",
+            e, type(e).__name__, traceback.format_exc(),
+        )
+        try:
+            logger.error(
+                "[danmaku-video][diag] _data=%r uploader2.data=%r uploader2.desc=%r",
+                _data, getattr(uploader2, 'data', None), getattr(uploader2, 'desc', None),
+            )
+        except Exception:
+            logger.error("[danmaku-video][diag] diag dump 自身失败", exc_info=True)
     finally:
         # 上传完成，清理压制产物（原始 tee 分段在弹幕版上传成功后另行清理）
         _safe_remove(out_mp4)
