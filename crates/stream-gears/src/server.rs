@@ -550,7 +550,12 @@ pub(crate) async fn _main(args: &[String]) -> AppResult<()> {
             split_size,
             split_time,
         } => biliup_cli::downloader::download(&url, output, split_size, split_time).await?,
-        Commands::Server { bind, port, auth } => {
+        Commands::Server {
+            bind,
+            port,
+            auth,
+            no_open_browser,
+        } => {
             info!(
                 "environment loaded and configuration parsed, initializing Postgres connection and running migrations..."
             );
@@ -601,7 +606,7 @@ pub(crate) async fn _main(args: &[String]) -> AppResult<()> {
                 .change_context(AppError::Unknown)?
                 .next()
                 .unwrap();
-            ApplicationController::serve(&addr, auth, service_register)
+            ApplicationController::serve(&addr, auth, no_open_browser, service_register)
                 .await
                 .attach("could not initialize application routes")?;
             // biliup_cli::run((&bind, port)).await?

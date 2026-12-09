@@ -22,7 +22,12 @@ use tracing_subscriber::{EnvFilter, Registry, reload};
 // Registry: 基础的 Subscriber 类型
 type LogHandle = reload::Handle<EnvFilter, Registry>;
 
-pub async fn run(addr: (&str, u16), auth: bool, log_handle: LogHandle) -> AppResult<()> {
+pub async fn run(
+    addr: (&str, u16),
+    auth: bool,
+    no_open_browser: bool,
+    log_handle: LogHandle,
+) -> AppResult<()> {
     // let config = Arc::new(AppConfig::parse());
 
     tracing::info!(
@@ -71,7 +76,7 @@ pub async fn run(addr: (&str, u16), auth: bool, log_handle: LogHandle) -> AppRes
         .change_context(AppError::Unknown)?
         .next()
         .unwrap();
-    ApplicationController::serve(&addr, auth, service_register)
+    ApplicationController::serve(&addr, auth, no_open_browser, service_register)
         .await
         .attach("could not initialize application routes")?;
     Ok(())

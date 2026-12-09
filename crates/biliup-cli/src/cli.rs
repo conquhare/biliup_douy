@@ -137,6 +137,12 @@ pub enum Commands {
         /// 开启登录密码认证
         #[arg(long, default_value = "false")]
         auth: bool,
+
+        /// 不在服务启动后自动打开浏览器界面
+        /// （供看门狗/任务计划等无人值守自动拉起时使用，避免反复弹窗；
+        ///   人工启动不带此参数即会自动打开浏览器）
+        #[arg(long, default_value = "false")]
+        no_open_browser: bool,
     },
     /// 列出所有已上传的视频
     List {

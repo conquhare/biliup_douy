@@ -119,8 +119,19 @@ async fn main() -> AppResult<()> {
             split_size,
             split_time,
         } => download(&url, output, split_size, split_time).await?,
-        Commands::Server { bind, port, auth } => {
-            biliup_cli::run((&bind, port), auth, console_reload_handle).await?
+        Commands::Server {
+            bind,
+            port,
+            auth,
+            no_open_browser,
+        } => {
+            biliup_cli::run(
+                (&bind, port),
+                auth,
+                no_open_browser,
+                console_reload_handle,
+            )
+            .await?
         }
         Commands::List {
             is_pubing,

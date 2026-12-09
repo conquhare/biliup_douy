@@ -12,6 +12,7 @@ use axum::routing::get;
 use axum_login::{AuthManagerLayerBuilder, login_required};
 use error_stack::ResultExt;
 use std::net::SocketAddr;
+use std::env;
 use time::Duration;
 use tokio::signal;
 use tokio::task::AbortHandle;
@@ -29,6 +30,7 @@ impl ApplicationController {
     pub async fn serve(
         addr: &SocketAddr,
         enable_login_guard: bool,
+        no_open_browser: bool,
         service_register: ServiceRegister,
     ) -> AppResult<()> {
         // 会话层配置
@@ -91,6 +93,14 @@ impl ApplicationController {
             .await
             .change_context(AppError::Unknown)?;
 
+        // 服务成功启动（端口已绑定）后，用系统默认浏览器打开服务界面
+        // 看门狗/任务计划等无人值守自动拉起时带 --no-open-browser，不弹窗
+        if !no_open_browser {
+            open_service_ui(addr);
+        } else {
+            info!("auto-open browser disabled (--no-open-browser), skipping");
+        }
+
         axum::serve(listener, app)
             .with_graceful_shutdown(shutdown_signal(
                 deletion_task.abort_handle(),
@@ -122,6 +132,48 @@ impl ApplicationController {
 
         Ok(())
     }
+}
+
+/// 服务成功启动后，用系统默认浏览器打开服务界面。
+///
+/// 行为复制自 agents2api：端口绑定成功即视为服务启动完成，此时打开 `http://<host>:<port>/`。
+///
+/// 开关（任一命中即不弹，二者取或）：
+/// 1. `--no-open-browser` CLI 标志：`serve()` 的 `no_open_browser` 参数为 true；
+/// 2. 环境变量 `BILIUP_NO_OPEN_BROWSER`：值为 `1`/`true`/`yes`/`on`（大小写不敏感）即视为开启。
+///    供看门狗/任务计划等无人值守自动拉起时使用——看门狗脚本设置该变量后仍可保持
+///    `biliup.exe` 裸启（依赖 main_loop 无子命令自动补 `server` 的机制），无需改动启动命令。
+///
+/// 其它细节：
+/// - `0.0.0.0` 等未指定地址会转换为 `127.0.0.1`，避免浏览器访问通配地址失败；
+/// - 在独立线程中执行，绝不阻塞异步运行时与启动流程；
+/// - 打开失败（无桌面环境/无默认浏览器等）仅记录日志，不影响服务运行。
+fn open_service_ui(addr: &SocketAddr) {
+    if env_flag_enabled("BILIUP_NO_OPEN_BROWSER") {
+        info!("env BILIUP_NO_OPEN_BROWSER is enabled, skipping auto-open browser");
+        return;
+    }
+    let host = if addr.ip().is_unspecified() {
+        "127.0.0.1".to_string()
+    } else {
+        addr.ip().to_string()
+    };
+    let url = format!("http://{}:{}/", host, addr.port());
+    info!("opening service UI in browser: {url}");
+    std::thread::spawn(move || {
+        if let Err(e) = open::that(&url) {
+            error!("failed to open service UI in browser at {url}: {e}");
+        }
+    });
+}
+
+/// 判断某个布尔型开关环境变量是否被开启。
+/// 认可 `1`/`true`/`yes`/`on`（大小写不敏感），其余值或未设置返回 false。
+fn env_flag_enabled(key: &str) -> bool {
+    matches!(
+        env::var(key).unwrap_or_default().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 /// 优雅关闭信号处理
