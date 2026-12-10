@@ -42,19 +42,35 @@ export default function Home() {
       renderFilterDropdown: Filter,
     },
     {
+      title: '更新日期',
+      dataIndex: 'date',
+      defaultSortOrder: 'descend' as SortOrder,
+      sorter: (a: any, b: any) => (a.date - b.date > 0 ? 1 : -1),
+      render: (time: number) => humDate(time),
+    },
+    {
       title: '链接',
       dataIndex: 'url',
     },
     {
       title: '封面',
       dataIndex: 'live_cover_path',
-    },
-    {
-      title: '更新日期',
-      dataIndex: 'date',
-      defaultSortOrder: 'descend' as SortOrder,
-      sorter: (a: any, b: any) => (a.date - b.date > 0 ? 1 : -1),
-      render: (time: number) => humDate(time),
+      render: (url: string) => {
+        if (!url) return null
+        const display = url.length > 48 ? `${url.slice(0, 48)}...` : url
+        return (
+          <a
+            href={url}
+            target="_blank"
+            // noreferrer: 不把含签名的封面 URL 作为 Referer 泄露给图片 CDN
+            // noopener: 防止新标签页通过 window.opener 反向控制本页(tabnabbing)
+            rel="noopener noreferrer"
+            title={url}
+          >
+            {display}
+          </a>
+        )
+      },
     },
   ]
 
