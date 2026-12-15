@@ -841,22 +841,33 @@ def _render_and_upload_danmaku_video(save_dir, output_prefix, stream_info, globa
     try:
         from biliup.plugins.bili_webup import BiliWeb
         from biliup.engine.upload import UploadBase
-        desc = (global_config or {}).get('description') or ''
+        # ⚠️ 不用 (global_config or {}).get('description') 写法：Nuitka 会把这个表达式
+        # 折叠/内联，异常时行号错报到本行且错误消息被拼成 "no attribute 'description'"，
+        # 完全误导排查方向（2026-12-15 弹幕版上传 4/4 全败，纯 Python 却能跑通）。
+        # 改成显式分支：类型先归一为 dict，再取值，异常点可精确定位。
+        if isinstance(global_config, dict):
+            desc = global_config.get('description') or ''
+        else:
+            logger.warning("[danmaku-video] global_config 非 dict (type=%s)，按空配置处理",
+                           type(global_config).__name__)
+            desc = ''
         # 用副本改写标题/简介，避免与原始稿件同名难以区分（原始稿件已提交完，不受影响）
         _data = dict(stream_info)
         _data['format_title'] = (stream_info.get('format_title') or '') + '【弹幕版】'
+        # 统一取一个归一后的 dict 引用，避免下方 8 处重复 `(global_config or {})` 被 Nuitka 折叠
+        _cfg = global_config if isinstance(global_config, dict) else {}
         uploader2 = BiliWeb(
             principal="",
             data=_data,
-            user=(global_config or {}).get('user', {}),
-            user_cookie=(global_config or {}).get('user_cookie', 'cookies.json'),
-            submit_api=(global_config or {}).get('submit_api'),
-            copyright=(global_config or {}).get('copyright', 2),
-            lines=(global_config or {}).get('lines', 'AUTO'),
-            tid=(global_config or {}).get('tid', 122),
-            tags=(global_config or {}).get('tags'),
+            user=_cfg.get('user', {}),
+            user_cookie=_cfg.get('user_cookie', 'cookies.json'),
+            submit_api=_cfg.get('submit_api'),
+            copyright=_cfg.get('copyright', 2),
+            lines=_cfg.get('lines', 'AUTO'),
+            tid=_cfg.get('tid', 122),
+            tags=_cfg.get('tags'),
             description=f"{desc}【弹幕版】",
-            dynamic=(global_config or {}).get('dynamic', ''),
+            dynamic=_cfg.get('dynamic', ''),
         )
         uploader2.upload([UploadBase.FileInfo(video=out_mp4, danmaku=None)],
                          database_row_id=database_row_id)
@@ -871,10 +882,24 @@ def _render_and_upload_danmaku_video(save_dir, output_prefix, stream_info, globa
             "[danmaku-video] 弹幕版视频上传失败: %r (type=%s)\n%s",
             e, type(e).__name__, traceback.format_exc(),
         )
+        # 诊断 dump 必须容错：_data / uploader2 可能在异常点尚未赋值，
+        # 直接引用会二次抛 UnboundLocalError 把真正的堆栈吞掉（2026-12-15 踩过）。
         try:
             logger.error(
+                "[danmaku-video][diag] global_config type=%s desc_key_present=%s "
+                "stream_info_keys=%s",
+                type(global_config).__name__,
+                'description' in global_config if isinstance(global_config, dict) else 'N/A',
+                sorted(stream_info.keys()) if isinstance(stream_info, dict) else repr(stream_info)[:200],
+            )
+        except Exception:
+            logger.error("[danmaku-video][diag] config dump 自身失败", exc_info=True)
+        try:
+            _u2 = locals().get('uploader2')
+            logger.error(
                 "[danmaku-video][diag] _data=%r uploader2.data=%r uploader2.desc=%r",
-                _data, getattr(uploader2, 'data', None), getattr(uploader2, 'desc', None),
+                locals().get('_data'), getattr(_u2, 'data', None) if _u2 else None,
+                getattr(_u2, 'desc', None) if _u2 else None,
             )
         except Exception:
             logger.error("[danmaku-video][diag] diag dump 自身失败", exc_info=True)
