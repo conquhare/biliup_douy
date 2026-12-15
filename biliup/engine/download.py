@@ -841,33 +841,41 @@ def _render_and_upload_danmaku_video(save_dir, output_prefix, stream_info, globa
     try:
         from biliup.plugins.bili_webup import BiliWeb
         from biliup.engine.upload import UploadBase
-        # ⚠️ 不用 (global_config or {}).get('description') 写法：Nuitka 会把这个表达式
-        # 折叠/内联，异常时行号错报到本行且错误消息被拼成 "no attribute 'description'"，
-        # 完全误导排查方向（2026-12-15 弹幕版上传 4/4 全败，纯 Python 却能跑通）。
-        # 改成显式分支：类型先归一为 dict，再取值，异常点可精确定位。
-        if isinstance(global_config, dict):
-            desc = global_config.get('description') or ''
-        else:
-            logger.warning("[danmaku-video] global_config 非 dict (type=%s)，按空配置处理",
-                           type(global_config).__name__)
-            desc = ''
+        # ⭐ 真因(2026-12-15 定位): global_config 的实际类型是 Rust 注入的 OnceConfig
+        # (crates/stream-gears/src/server.rs:311)，不是 dict。
+        # OnceConfig.get(key) 在 **key 不存在且未传 default** 时会主动抛
+        #   AttributeError("object has no attribute '<key>'")   (server.rs:351-356)
+        # 原代码 (global_config or {}).get('description') 未传 default → 该 key 不存在 → 抛异常，
+        # 导致弹幕版上传 4/4 全败。异常消息里是 'description'，极易误判为 Nuitka 折叠问题。
+        # ✅ 正解: 显式传 default，OnceConfig 与 dict 都不会抛，且能真正读到配置值。
+        def _cfg_get(key, default=None):
+            if global_config is None:
+                return default
+            getter = getattr(global_config, 'get', None)
+            if getter is None:
+                return default
+            try:
+                val = getter(key, default)   # 关键: 必须带 default
+            except Exception:
+                return default
+            return default if val is None else val
+
+        desc = _cfg_get('description', '')
         # 用副本改写标题/简介，避免与原始稿件同名难以区分（原始稿件已提交完，不受影响）
         _data = dict(stream_info)
         _data['format_title'] = (stream_info.get('format_title') or '') + '【弹幕版】'
-        # 统一取一个归一后的 dict 引用，避免下方 8 处重复 `(global_config or {})` 被 Nuitka 折叠
-        _cfg = global_config if isinstance(global_config, dict) else {}
         uploader2 = BiliWeb(
             principal="",
             data=_data,
-            user=_cfg.get('user', {}),
-            user_cookie=_cfg.get('user_cookie', 'cookies.json'),
-            submit_api=_cfg.get('submit_api'),
-            copyright=_cfg.get('copyright', 2),
-            lines=_cfg.get('lines', 'AUTO'),
-            tid=_cfg.get('tid', 122),
-            tags=_cfg.get('tags'),
+            user=_cfg_get('user', {}),
+            user_cookie=_cfg_get('user_cookie', 'cookies.json'),
+            submit_api=_cfg_get('submit_api'),
+            copyright=_cfg_get('copyright', 2),
+            lines=_cfg_get('lines', 'AUTO'),
+            tid=_cfg_get('tid', 122),
+            tags=_cfg_get('tags'),
             description=f"{desc}【弹幕版】",
-            dynamic=_cfg.get('dynamic', ''),
+            dynamic=_cfg_get('dynamic', ''),
         )
         uploader2.upload([UploadBase.FileInfo(video=out_mp4, danmaku=None)],
                          database_row_id=database_row_id)
