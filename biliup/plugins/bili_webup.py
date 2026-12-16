@@ -440,19 +440,46 @@ class BiliBili:
                 'name': f.name,
                 'size': total_size,
             }
-            # preupload 偶发不返回 endpoint 字段(连续上传触发限流/风控)，指数退避重试最多8次
+            # preupload 偶发不返回 endpoint 字段(连续上传触发限流/风控)，指数退避重试
+            # 分两种策略:
+            #   code=601(上传视频过快) => B 站风控窗口通常十几分钟起，短重试必死，
+            #                             改走长退避(60s 起翻倍, 封顶 600s, 总容忍 40min)
+            #   其他                    => 保留原 8 次快重试(约 2.5min)，避免网络抖动拖住投稿
             import time as _time
+            _RATE_LIMIT_CODE = 601
+            _FAST_DEADLINE = 8          # 快重试次数
+            _SLOW_BUDGET = 40 * 60      # 限流场景总容忍秒数
             ret = {}
-            for _attempt in range(8):
+            _attempt = 0
+            _t_start = _time.time()
+            _slow = False
+            while True:
                 resp = self.__session.get(
                     f"https://member.bilibili.com/preupload?{self._auto_os['query']}", params=query,
                     timeout=5)
                 ret = resp.json()
                 logger.debug(f"preupload: {ret}")
                 if 'endpoint' in ret and ret.get('os'):
+                    if _slow:
+                        logger.info(f"preupload 限流恢复，重试 {_attempt} 次后拿到 endpoint")
                     break
-                wait = min(5 * (_attempt + 1), 30)  # 5,10,15,20,25,30,30,30
-                logger.warning(f"preupload 缺 endpoint(os={ret.get('os')}, keys={list(ret.keys())[:5]})，第{_attempt+1}次重试，等{wait}s")
+                _attempt += 1
+                if ret.get('code') == _RATE_LIMIT_CODE:
+                    # 601: 切到长退避，直到总预算耗尽
+                    _slow = True
+                    wait = min(60 * (2 ** (min(_attempt, 4) - 1)), 600)
+                    if _time.time() - _t_start + wait > _SLOW_BUDGET:
+                        logger.error(f"preupload 限流(code=601)退避已超 {_SLOW_BUDGET // 60}min 预算，放弃: {ret.get('info')}")
+                        break
+                    logger.warning(f"preupload 被限流(code=601: {ret.get('info')})，第{_attempt}次长退避，等{wait}s"
+                                   f"（已耗 {int(_time.time() - _t_start)}s / 预算 {_SLOW_BUDGET}s）")
+                    _time.sleep(wait)
+                    continue
+                if _slow or _attempt >= _FAST_DEADLINE:
+                    logger.error(f"preupload 连续失败 {_attempt} 次，放弃")
+                    break
+                wait = min(5 * _attempt, 30)  # 5,10,15,20,25,30,30,30
+                logger.warning(f"preupload 缺 endpoint(os={ret.get('os')}, keys={list(ret.keys())[:5]})，第{_attempt}次重试，等{wait}s")
                 _time.sleep(wait)
             if 'endpoint' not in ret:
                 # 打印 info/code/message 真实内容，定位限流码(如601上传过快/406等)
