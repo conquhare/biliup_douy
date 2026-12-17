@@ -700,10 +700,24 @@ def sync_download(stream_url, headers, segment_duration=0, max_file_size=100, ou
         filtered_info['principal'] = ""
         filtered_info["data"] = stream_info
         uploader = BiliWebAsync(**filtered_info, video_queue=video_queue)
-        uploader.upload(total_size=max_file_size * 1024 * 1024,
-                        stop_event=stop_event, output_prefix=output_prefix,
-                        file_name_callback=file_name_callback, database_row_id=database_row_id)
+        _upload_result = uploader.upload(
+            total_size=max_file_size * 1024 * 1024,
+            stop_event=stop_event, output_prefix=output_prefix,
+            file_name_callback=file_name_callback, database_row_id=database_row_id)
         logger.info(f"{stream_info['name']} 上传器结束")
+
+        # ⭐ 原始多P 稿件是否真的投上了。兼容旧返回（list）→ 视为未知，按成功处理。
+        # 2026-12-17 事故：preupload 连续失败 8 次 → videos.aid 为 None，
+        # 但 upload() 照常返回，弹幕版上传后源分段被删 → 原始稿件永久无法补投。
+        if isinstance(_upload_result, dict):
+            _origin_submitted = bool(_upload_result.get('submitted'))
+            logger.info(
+                f"[origin] 原始多P 投稿状态: submitted={_origin_submitted} "
+                f"aid={_upload_result.get('aid')} bvid={_upload_result.get('bvid')} "
+                f"parts={_upload_result.get('parts')}")
+        else:
+            _origin_submitted = True
+            logger.warning("[origin] 上传器返回旧格式，无法确认原始投稿状态，按成功处理")
 
         # ⭐ 碎段合并：把 <5 分钟的本地分段并入相邻段。
         # 必须在 uploader.upload() **之后**做 —— 上传流的 total_size 是 preupload
@@ -729,7 +743,8 @@ def sync_download(stream_url, headers, segment_duration=0, max_file_size=100, ou
         logger.info(f"[danmaku-video] upload 线程到达弹幕压制入口 render={danmaku_render_video} save_dir={save_dir}")
         _render_and_upload_danmaku_video(
             save_dir, output_prefix, stream_info, global_config, database_row_id,
-            danmaku_render_video=danmaku_render_video)
+            danmaku_render_video=danmaku_render_video,
+            origin_submitted=_origin_submitted)
 
     downloader = SyncDownloader(stream_url, headers, segment_duration, max_file_size, output_prefix, video_queue,
                                 refresh_url_callback=refresh_url_callback,
@@ -787,7 +802,7 @@ def _concat_videos(seg_paths: List[str], out_path: str) -> bool:
 
 
 def _render_and_upload_danmaku_video(save_dir, output_prefix, stream_info, global_config, database_row_id,
-                                  danmaku_render_video=None):
+                                  danmaku_render_video=None, origin_submitted=True):
     """边录边传结束后，把全场累计弹幕压制到合并视频，作为独立稿件上传。
 
     设计约束（必读）：边录边传的弹幕是【累计】时间轴 —— 每段
@@ -929,9 +944,20 @@ def _render_and_upload_danmaku_video(save_dir, output_prefix, stream_info, globa
         uploader2.upload([UploadBase.FileInfo(video=out_mp4, danmaku=None)],
                          database_row_id=database_row_id)
         logger.info(f"[danmaku-video] 弹幕版视频已作为独立稿件上传: {out_mp4}")
-        # 弹幕版上传成功后，清理本场原始分段视频（大文件）。
-        # ass/xml/json 体积小，保留以备复查/重压制。清理失败不影响流程。
-        _cleanup_segment_videos(save_dir, seg_paths)
+        # 清理本场原始分段视频（大文件）。ass/xml/json 体积小，保留以备复查/重压制。
+        #
+        # ⚠️ 只有【原始多P 稿件确认投稿成功】才允许删除源分段。
+        # 2026-12-17 事故（音乐实验室 12_03 场）：preupload 连续失败 8 次 → 原始稿件
+        # 根本没投上，但弹幕版独立稿件上传成功后就执行了清理 → 648.2MB 源分段被删，
+        # 原始多P 永久无法补投，只剩一条弹幕版稿件。
+        # 源分段是重压/补投的唯一素材，宁可占磁盘也不能在状态未确认时删除。
+        if origin_submitted:
+            _cleanup_segment_videos(save_dir, seg_paths)
+        else:
+            logger.error(
+                "[danmaku-video] ⚠️ 原始多P 稿件未投稿成功，保留 %d 个源分段（%s）以备补投。"
+                "弹幕版已作为独立稿件上传，二者互不影响。",
+                len(seg_paths), save_dir)
     except Exception as e:
         # Nuitka 会把 try 块折叠成单帧，logger.exception 的 traceback 看不到真实抛点。
         # 故显式打全堆栈 + 关键对象状态，定位 .description 之类 AttributeError 的真实来源。

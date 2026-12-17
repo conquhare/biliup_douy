@@ -241,9 +241,22 @@ class BiliWebAsync(UploadBase):
             except Exception as e:
                 logger.warning(f"弹幕字幕统一上传失败（不影响录制与投稿）: {e}")
 
+        # ⚠️ 返回值必须带投稿状态：调用方（download.py 的 sync_download）要据此决定
+        # 能否清理本地分段。2026-12-17 事故：preupload 连续失败 → videos.aid 为 None，
+        # 但 upload() 照常返回，调用方误以为投稿成功，弹幕版上传后把源分段删了，
+        # 原始多P 稿件永久无法补投。
         file_list = []
-        logger.info("[upload-return] upload() 即将 return，交还控制权给 sync_download")
-        return file_list
+        _submitted = videos.aid is not None
+        logger.info(
+            f"[upload-return] upload() 即将 return，交还控制权给 sync_download "
+            f"(aid={videos.aid} bvid={getattr(videos, 'bvid', None)} 投稿成功={_submitted})")
+        return {
+            'submitted': _submitted,
+            'aid': videos.aid,
+            'bvid': getattr(videos, 'bvid', None),
+            'parts': len(videos.videos or []),
+            'file_list': file_list,
+        }
 
     def creditsToDesc_v2(self):
         desc_v2 = []
