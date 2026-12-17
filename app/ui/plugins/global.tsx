@@ -277,6 +277,20 @@ const Global: React.FC = () => {
               ]}
               stopValidateWithError={true}
             />
+            <Form.InputNumber
+              field="segment_merge_min_seconds"
+              label="碎段合并阈值(秒)"
+              placeholder="默认 300（5 分钟）"
+              extraText="录制结束后，把本地落盘分段中真实时长小于此值的段并入相邻段。直播开局抖动/中途断流常产生几十秒的碎片分P，合并后弹幕版的合并源更整洁。留空按 300 秒；填 0 关闭合并。仅影响本地落盘文件，线上分P 不受影响。"
+              style={{ width: '100%' }}
+              fieldStyle={{
+                alignSelf: 'stretch',
+                padding: 0,
+              }}
+              min={0}
+              max={1800}
+              disabled={formApi.getValue('downloader') === 'sync-downloader' ? false : true}
+            />
           </>
         ) : null}
         <Form.Select

@@ -48,6 +48,36 @@ logger = logging.getLogger('biliup')
 SYNC_SEGMENT_BITRATE_CEILING_MBPS = 30   # 码率上限估算，同时是数据安全下限
 SYNC_MAX_SEGMENT_MB = 8 * 1024           # 封顶，与 stream_gears 的 8GB 上限一致
 
+# ── 碎段合并（录制结束后把过短本地分段并入相邻段）──────────────────
+# 阈值：真实时长 < 此值的分段视为「碎段」（默认 300s = 5 分钟）。
+# 可在配置里用 segment_merge_min_seconds 覆盖；设为 0 或负数即关闭合并。
+# 详见 biliup/engine/segment_merge.py 的设计说明与安全约束。
+SEGMENT_MERGE_MIN_SECONDS = 300.0
+
+
+def _cfg_num(cfg, key, default):
+    """从配置读取数值项，容忍 OnceConfig / dict / None。
+
+    ⚠️ Rust 注入的 OnceConfig.get(key) 在 key 不存在**且未传 default**时
+    会主动抛 AttributeError（crates/stream-gears/src/server.rs:351），
+    所以任何配置读取都必须显式带 default。
+    """
+    if cfg is None:
+        return default
+    getter = getattr(cfg, 'get', None)
+    if getter is None:
+        return default
+    try:
+        val = getter(key, default)
+    except Exception:
+        return default
+    if val is None:
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
 
 class DownloadBase(ABC):
     def __init__(self, fname, url, config, suffix=None, opt_args=None):
@@ -674,6 +704,25 @@ def sync_download(stream_url, headers, segment_duration=0, max_file_size=100, ou
                         stop_event=stop_event, output_prefix=output_prefix,
                         file_name_callback=file_name_callback, database_row_id=database_row_id)
         logger.info(f"{stream_info['name']} 上传器结束")
+
+        # ⭐ 碎段合并：把 <5 分钟的本地分段并入相邻段。
+        # 必须在 uploader.upload() **之后**做 —— 上传流的 total_size 是 preupload
+        # 申报的硬上限，queue_reader_generator 按它截断，多塞数据会被静默丢弃。
+        # 这里只动本地 _N.mkv（后续压弹幕版的源），线上分P 已在录制时切好不受影响。
+        # 放在弹幕压制**之前**：合并后分段数变少，弹幕版合并源也少一个碎片。
+        try:
+            _merge_min = _cfg_num(global_config, 'segment_merge_min_seconds',
+                                 SEGMENT_MERGE_MIN_SECONDS)
+            if _merge_min and _merge_min > 0:
+                from biliup.engine.segment_merge import merge_short_segments
+                _n = merge_short_segments(save_dir, output_prefix,
+                                          min_seconds=_merge_min, dry_run=False)
+                if _n:
+                    logger.info(f"[merge] 碎段合并完成，共 {_n} 组")
+            else:
+                logger.info("[merge] 碎段合并已关闭(min_seconds<=0)")
+        except Exception:
+            logger.exception("[merge] 碎段合并异常（不影响投稿，继续弹幕压制）")
 
         # ⚠️ 弹幕版：边录边传主流程（原始多P稿件）结束后，若开启 danmaku_render_video，
         # 把全场累计弹幕压制到合并后的视频，作为【独立稿件】上传（两套、两个视频）。

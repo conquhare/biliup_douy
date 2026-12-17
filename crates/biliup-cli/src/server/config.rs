@@ -321,6 +321,13 @@ pub struct Config {
     #[serde(default)]
     pub sync_save_dir: Option<PathBuf>,
 
+    /// 碎段合并阈值（秒）：录制结束后把真实时长小于此值的本地分段并入相邻段。
+    /// 默认 300（5 分钟）；设为 0 或负数关闭合并。
+    /// ⚠️ 必须在此声明，否则 serde 反序列化时会丢弃该键 → 前端回填不到、改动不生效
+    /// （与 LOGGING 字段同一类坑）。Python 侧读取见 engine/download.py:_cfg_num。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment_merge_min_seconds: Option<u32>,
+
     // 其他平台设置
     /// 快手Cookie
     #[serde(default)]
