@@ -61,6 +61,7 @@ import logging
 import os
 import re
 import subprocess
+import threading
 
 logger = logging.getLogger('biliup.engine.segment_merge')
 
@@ -93,23 +94,48 @@ def _seg_real_duration(seg_path, timeout=900):
         return None
 
     last_end = {}
-    try:
-        for line in proc.stdout:          # 逐行消费，内存恒定
-            parts = line.rstrip('\r\n').split(',')
-            if len(parts) < 2:
-                continue
-            try:
-                end = float(parts[1])
-            except ValueError:
-                continue                   # pts=N/A 的包
-            if len(parts) > 2 and parts[2]:
+
+    def _consume():
+        # 逐行消费，内存恒定。放线程里跑，主线程才能施加超时。
+        try:
+            for line in proc.stdout:
+                parts = line.rstrip('\r\n').split(',')
+                if len(parts) < 2:
+                    continue
                 try:
-                    end += float(parts[2])
+                    end = float(parts[1])
                 except ValueError:
-                    pass
-            if end > last_end.get(parts[0], -1):
-                last_end[parts[0]] = end
-        proc.wait(timeout=timeout)
+                    continue               # pts=N/A 的包
+                if len(parts) > 2 and parts[2]:
+                    try:
+                        end += float(parts[2])
+                    except ValueError:
+                        pass
+                if end > last_end.get(parts[0], -1):
+                    last_end[parts[0]] = end
+        except Exception as e:             # 管道被关闭等
+            logger.debug('[merge] ffprobe 读取线程结束 %s: %s',
+                         os.path.basename(seg_path), e)
+
+    reader = threading.Thread(target=_consume, daemon=True)
+    reader.start()
+
+    # ⚠️ 超时必须施加在【等待读取结束】上，而不是 wait() 里。
+    # 旧写法把 proc.wait(timeout) 放在读循环之后：ffprobe 若卡死（网络盘抖动、
+    # 文件句柄被占），读循环会永久阻塞在 readline，timeout 根本执行不到 →
+    # 整个录制收尾线程挂住（M-1）。现在主线程等 reader，超时即 kill。
+    reader.join(timeout=timeout)
+    try:
+        if reader.is_alive():
+            logger.warning('[merge] ffprobe 探测超时 %ss，放弃 %s',
+                           timeout, os.path.basename(seg_path))
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            reader.join(timeout=10)
+            return None
+        proc.wait(timeout=30)
     except Exception as e:
         logger.warning('[merge] ffprobe 探测中断 %s: %s', os.path.basename(seg_path), e)
         try:
@@ -198,20 +224,14 @@ def plan_merge(segments, min_seconds=DEFAULT_MIN_SECONDS):
         src_paths = [g[1] for g in group]
 
         # 决定并到哪：优先后一段（j），否则前一段（i-1）
-        if j < n:
+        if j < n and _ok(items[j][2]):
             target_no, target_path, target_dur = items[j]
-            if not _ok(target_dur):
-                i = j + 1            # 后一段时长未知，跳过整组不合并
-                continue
             # 碎段时间上早于后一段 → 先碎段、后目标
             concat_paths = src_paths + [target_path]
             plans.append((target_no, src_nos, concat_paths, target_path, round(total, 3)))
             i = j + 1                # 后一段已作为目标，跳过
-        elif i > 0:
+        elif i > 0 and _ok(items[i - 1][2]):
             target_no, target_path, target_dur = items[i - 1]
-            if not _ok(target_dur):
-                i = j
-                continue
             # ⚠️ 尾段碎片时间上**晚于**前一段 → 必须目标在前、碎片在后。
             # 若写成 src_paths + [target_path]，合并文件开头会变成几十秒尾巴，
             # 且备份随即被删 → 原始正确顺序永久丢失（F-1）。
@@ -219,8 +239,11 @@ def plan_merge(segments, min_seconds=DEFAULT_MIN_SECONDS):
             plans.append((target_no, src_nos, concat_paths, target_path, round(total, 3)))
             i = j
         else:
-            # 全场只有一段且是碎段 → 无处可并
-            logger.info('[merge] 仅 1 段且为碎段（%.1fs），无处可并，保持原样', dur)
+            # 前一段时长未知（或没有前一段）→ 无处可并
+            if j < n:
+                logger.info('[merge] 段%d 为碎段（%.1fs）但后一段时长未知，不合并', seg_no, dur)
+            else:
+                logger.info('[merge] 仅 1 段且为碎段（%.1fs），无处可并，保持原样', dur)
             i = j
 
     return plans
@@ -250,9 +273,12 @@ def _concat_with_real_duration(seg_paths, out_path):
         with open(list_path, 'w', encoding='utf-8') as f:
             f.write('\n'.join(lines) + '\n')
 
+        # ⚠️ 不要加 -reset_timestamps：它在 matroska 输出上是 no-op
+        # （concat/matroska muxer 都无此选项，ffmpeg 静默忽略），留着会让人
+        # 误以为 PTS 连续靠它保证。真正的保证是 list 里每段的真实 duration。
         cmd = ['ffmpeg', '-y', '-loglevel', 'error',
                '-f', 'concat', '-safe', '0', '-i', list_path,
-               '-c', 'copy', '-reset_timestamps', '1', out_path]
+               '-c', 'copy', out_path]
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               timeout=3600)
         if proc.returncode != 0:

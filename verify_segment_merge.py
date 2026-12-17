@@ -33,7 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from biliup.engine import segment_merge as sm  # noqa: E402
 
 RECORD_DIR = r'E:/biliup_live_rec/biliup_run/bilirun_record'
-WORK_DIR = r'E:/biliup_live_rec/biliup_run/_segmerge_verify'
+WORK_DIR = os.environ.get('SEGMERGE_VERIFY_DIR') or r'E:/biliup_live_rec/biliup_run/_segmerge_verify'
 POOL_DIR = os.path.join(WORK_DIR, 'pool')
 
 # 真实录制分段（同一场 2026-12-14 22_18，编码参数一致，concat -c copy 安全）
