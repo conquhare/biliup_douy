@@ -440,6 +440,12 @@ class BiliBili:
                 'name': f.name,
                 'size': total_size,
             }
+            # 2026-12-23: preupload 改用必剪(bcut-pc)参数绕过 web 端 406/601 风控。
+            # biliLive-tools PR#306 同款方案(生产验证无风控): 同一 preupload URL,
+            # 仅换 profile/version/build 三参数、删 ssl; 分片/合并/提交接口全部不变。
+            if self._auto_os['os'] == 'upos':
+                query.update({'profile': 'ugcfx/bcut-pc', 'version': '3.11.20', 'build': 22559864})
+                query.pop('ssl', None)
             # preupload 偶发不返回 endpoint 字段(连续上传触发限流/风控)，指数退避重试
             # 分两种策略:
             #   code=601(上传视频过快) => B 站风控窗口通常十几分钟起，短重试必死，
@@ -475,7 +481,18 @@ class BiliBili:
                                    f"（已耗 {int(_time.time() - _t_start)}s / 预算 {_SLOW_BUDGET}s）")
                     _time.sleep(wait)
                     continue
-                if _slow or _attempt >= _FAST_DEADLINE:
+                if _slow:
+                    # 2026-12-23 修复: 限流退避途中偶发非601响应(如瞬时缺endpoint)不应立即放弃，
+                    # 原逻辑 `if _slow or ...` 会把40min预算作废(实测12-23 01:01 连续失败9次放弃)。
+                    # 限流态下继续按长退避走，直到预算耗尽。
+                    logger.warning(f"preupload 限流退避中收到非601响应(os={ret.get('os')}, keys={list(ret.keys())[:5]})，继续长退避")
+                    wait = min(60 * (2 ** (min(_attempt, 4) - 1)), 600)
+                    if _time.time() - _t_start + wait > _SLOW_BUDGET:
+                        logger.error(f"preupload 退避已超 {_SLOW_BUDGET // 60}min 预算，放弃")
+                        break
+                    _time.sleep(wait)
+                    continue
+                if _attempt >= _FAST_DEADLINE:
                     logger.error(f"preupload 连续失败 {_attempt} 次，放弃")
                     break
                 wait = min(5 * _attempt, 30)  # 5,10,15,20,25,30,30,30

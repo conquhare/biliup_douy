@@ -504,10 +504,58 @@ class BiliBili:
             'name': file_name,
             'size': total_size,
         }
-        resp = self.__session.get(
-            f"https://member.bilibili.com/preupload?{self._auto_os['query']}", params=query,
-            timeout=5)
-        ret = resp.json()
+        # 2026-12-23: preupload 改用必剪(bcut-pc)参数绕过 web 端 406/601 风控
+        # (biliLive-tools PR#306 同款方案)。仅 preupload 换参数，分片/合并/提交不变。
+        query.update({'profile': 'ugcfx/bcut-pc', 'version': '3.11.20', 'build': 22559864})
+        query.pop('ssl', None)
+        # 2026-12-23: sync 链路 preupload 原先无任何重试，遇 601 限流/缺endpoint 一击即溃
+        # (实测12-22 03:40 与 04:34 两次分段直接丢弃)。此处补双策略退避，与 bili_webup.py 一致:
+        #   code=601(上传过快) => 长退避 60s 起翻倍封顶 600s，总预算 40min
+        #   其他缺字段         => 快重试 8 次(5/10/15/20/25/30/30/30s，约 135s)
+        import time as _time
+        _RATE_LIMIT_CODE = 601
+        _FAST_DEADLINE = 8
+        _SLOW_BUDGET = 40 * 60
+        ret = {}
+        _attempt = 0
+        _t_start = _time.time()
+        _slow = False
+        while True:
+            resp = self.__session.get(
+                f"https://member.bilibili.com/preupload?{self._auto_os['query']}", params=query,
+                timeout=5)
+            ret = resp.json()
+            logger.debug(f"preupload: {ret}")
+            if "chunk_size" in ret:
+                if _slow:
+                    logger.info(f"preupload 限流恢复，重试 {_attempt} 次后拿到 chunk_size")
+                break
+            _attempt += 1
+            if ret.get('code') == _RATE_LIMIT_CODE:
+                _slow = True
+                wait = min(60 * (2 ** (min(_attempt, 4) - 1)), 600)
+                if _time.time() - _t_start + wait > _SLOW_BUDGET:
+                    logger.error(f"preupload 限流(code=601)退避已超 {_SLOW_BUDGET // 60}min 预算，放弃: {ret.get('info')}")
+                    break
+                logger.warning(f"preupload 被限流(code=601: {ret.get('info')})，第{_attempt}次长退避，等{wait}s"
+                               f"（已耗 {int(_time.time() - _t_start)}s / 预算 {_SLOW_BUDGET}s）")
+                _time.sleep(wait)
+                continue
+            if _slow:
+                # 限流退避途中偶发非601响应不放弃，继续长退避直到预算耗尽
+                logger.warning(f"preupload 限流退避中收到非601响应(os={ret.get('os')}, keys={list(ret.keys())[:5]})，继续长退避")
+                wait = min(60 * (2 ** (min(_attempt, 4) - 1)), 600)
+                if _time.time() - _t_start + wait > _SLOW_BUDGET:
+                    logger.error(f"preupload 退避已超 {_SLOW_BUDGET // 60}min 预算，放弃")
+                    break
+                _time.sleep(wait)
+                continue
+            if _attempt >= _FAST_DEADLINE:
+                logger.error(f"preupload 连续失败 {_attempt} 次，放弃")
+                break
+            wait = min(5 * _attempt, 30)
+            logger.warning(f"preupload 缺 chunk_size(os={ret.get('os')}, keys={list(ret.keys())[:5]})，第{_attempt}次重试，等{wait}s")
+            _time.sleep(wait)
         if "chunk_size" not in ret:
             # preupload 未返回 chunk_size，无法上传。打「上传完成」日志供前端清除状态条目。
             logger.warning(f"{file_name} preupload 未返回 chunk_size，跳过上传: {ret}")
