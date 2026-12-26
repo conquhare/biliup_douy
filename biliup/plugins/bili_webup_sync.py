@@ -463,6 +463,30 @@ class BiliBili:
             file_name_callback: Callable[[str], None] = None,
             submit_api: Callable[[str], None] = None
     ):
+        # ⚠️ 本方法运行在 daemon 线程(upload_N)，异常默认只进无人收取的 stderr。
+        # 2026-12-24~12-27 事故: bcut 参数导致 ?uploads 400 → KeyError 每段静默死亡,
+        # ds_update.log 只剩"开始上传/os: upos"再无下文, 全部场次 0 投稿无人察觉。
+        # 此处整体兜底: 任何异常必须落 ERROR 日志并置 stop_event, 禁止静默死亡。
+        try:
+            return self._upload_stream_impl(stream_queue, file_name, total_size, lines,
+                                            videos, stop_event, file_name_callback, submit_api)
+        except Exception as e:
+            import traceback as _tb
+            logger.error(f"{file_name} 上传线程异常(原先会静默死亡): {type(e).__name__}: {e}\n"
+                         f"{_tb.format_exc()}")
+            stop_event.set()
+
+    def _upload_stream_impl(
+            self,
+            stream_queue: queue.SimpleQueue,
+            file_name,
+            total_size,
+            lines='AUTO',
+            videos: 'Data' = None,
+            stop_event: threading.Event = None,
+            file_name_callback: Callable[[str], None] = None,
+            submit_api: Callable[[str], None] = None
+    ):
         from biliup.app import context
 
         logger.info(f"{file_name} 开始上传")
@@ -504,10 +528,15 @@ class BiliBili:
             'name': file_name,
             'size': total_size,
         }
-        # 2026-12-23: preupload 改用必剪(bcut-pc)参数绕过 web 端 406/601 风控
-        # (biliLive-tools PR#306 同款方案)。仅 preupload 换参数，分片/合并/提交不变。
-        query.update({'profile': 'ugcfx/bcut-pc', 'version': '3.11.20', 'build': 22559864})
-        query.pop('ssl', None)
+        # 2026-12-27 回退 bcut-pc 参数(37d5270, 2026-12-23 引入):
+        # preupload 用 ugcfx/bcut-pc 时 B 站分配 ugcfxever 桶, 该桶拒绝
+        # POST ?uploads 分片初始化(HTTP 400 InvalidArgument ec=400001004,
+        # 实测 _t_probe_preupload_full.py), 旧 bup 档案的 ugcever 桶正常。
+        # 只抄了 preupload 参数没抄配套上传协议 => 每个分段上传线程 KeyError
+        # 静默死亡, 12-24~12-27 全部场次 0 投稿、分段只进不出撑爆磁盘。
+        # 回退旧参数; 601 限流防护由下方双策略退避承担, 不依赖 bcut。
+        # query.update({'profile': 'ugcfx/bcut-pc', 'version': '3.11.20', 'build': 22559864})
+        # query.pop('ssl', None)
         # 2026-12-23: sync 链路 preupload 原先无任何重试，遇 601 限流/缺endpoint 一击即溃
         # (实测12-22 03:40 与 04:34 两次分段直接丢弃)。此处补双策略退避，与 bili_webup.py 一致:
         #   code=601(上传过快) => 长退避 60s 起翻倍封顶 600s，总预算 40min
@@ -638,8 +667,14 @@ class BiliBili:
             "X-Upos-Auth": auth
         }
         # 向上传地址申请上传，得到上传id等信息
-        upload_id = self.__session.post(f'{url}?uploads&output=json', timeout=15,
-                                        headers=headers).json()["upload_id"]
+        # 2026-12-27: ?uploads 可能 400(如 ugcfxever 桶/风控), .json() 后取
+        # ["upload_id"] 的 KeyError 曾致 daemon 上传线程静默死亡(12-24~12-27 全场次 0 投稿)。
+        # 显式检查并抛带上下文的错误, 由 upload_stream 顶层兜底落 ERROR 日志。
+        _uploads_resp = self.__session.post(f'{url}?uploads&output=json', timeout=15,
+                                            headers=headers).json()
+        if "upload_id" not in _uploads_resp:
+            raise RuntimeError(f"?uploads 初始化失败(upload_id 缺失): {_uploads_resp}")
+        upload_id = _uploads_resp["upload_id"]
         # 开始上传
         parts = []  # 分块信息
         chunks = math.ceil(total_size / chunk_size)  # 获取分块数量

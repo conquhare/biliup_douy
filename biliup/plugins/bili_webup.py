@@ -440,12 +440,16 @@ class BiliBili:
                 'name': f.name,
                 'size': total_size,
             }
-            # 2026-12-23: preupload 改用必剪(bcut-pc)参数绕过 web 端 406/601 风控。
-            # biliLive-tools PR#306 同款方案(生产验证无风控): 同一 preupload URL,
-            # 仅换 profile/version/build 三参数、删 ssl; 分片/合并/提交接口全部不变。
-            if self._auto_os['os'] == 'upos':
-                query.update({'profile': 'ugcfx/bcut-pc', 'version': '3.11.20', 'build': 22559864})
-                query.pop('ssl', None)
+            # 2026-12-27 回退 bcut-pc 参数(37d5270, 2026-12-23 引入):
+            # preupload 用 ugcfx/bcut-pc 时 B 站分配 ugcfxever 桶, 该桶拒绝
+            # POST ?uploads 分片初始化(HTTP 400 InvalidArgument ec=400001004,
+            # 实测 _t_probe_preupload_full.py), 旧 bup 档案的 ugcever 桶正常。
+            # 只抄了 preupload 参数没抄配套上传协议 => 每个分段上传线程 KeyError
+            # 静默死亡, 12-24~12-27 全部场次 0 投稿、分段只进不出撑爆磁盘。
+            # 回退旧参数; 601 限流防护由下方双策略退避承担, 不依赖 bcut。
+            # if self._auto_os['os'] == 'upos':
+            #     query.update({'profile': 'ugcfx/bcut-pc', 'version': '3.11.20', 'build': 22559864})
+            #     query.pop('ssl', None)
             # preupload 偶发不返回 endpoint 字段(连续上传触发限流/风控)，指数退避重试
             # 分两种策略:
             #   code=601(上传视频过快) => B 站风控窗口通常十几分钟起，短重试必死，
@@ -640,8 +644,12 @@ class BiliBili:
             "X-Upos-Auth": auth
         }
         # 向上传地址申请上传，得到上传id等信息
-        upload_id = self.__session.post(f'{url}?uploads&output=json', timeout=15,
-                                        headers=headers).json()["upload_id"]
+        # 2026-12-27: ?uploads 可能 400(ugcfxever 桶/风控), KeyError 曾静默杀死上传线程。
+        _uploads_resp = self.__session.post(f'{url}?uploads&output=json', timeout=15,
+                                            headers=headers).json()
+        if "upload_id" not in _uploads_resp:
+            raise RuntimeError(f"?uploads 初始化失败(upload_id 缺失): {_uploads_resp}")
+        upload_id = _uploads_resp["upload_id"]
         # 开始上传
         parts = []  # 分块信息
         chunks = math.ceil(total_size / chunk_size)  # 获取分块数量
