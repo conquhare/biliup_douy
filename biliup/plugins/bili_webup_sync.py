@@ -33,6 +33,13 @@ from ..engine.upload import UploadBase, logger
 
 logger = logging.getLogger('biliup.engine.bili_web_sync')
 
+# ⭐ 跨场追加判定阈值（用户规则 2026-12-28）：同一房间两次成功投稿间隔 ≤ 此值
+# （断流重连/跨00点接续）→ 允许追加到上一场稿件；间隔 > 此值（隔了几个小时的新一场）
+# → 必须开新稿件。旧 bug: sync_downloader_map 只按房间 id 复用上一场 aid 且从不清除，
+# 次日场次全被追加进前几场的稿件（如 11-21 22_40 挂进 11-19 22_56 的 BV，371 稿件中
+# 132 处跨场拼接）。修复需走 CI 重建（Python 固化进 pyd）。
+_SESSION_GAP_SECONDS = 6 * 3600
+
 
 def resolve_ass_file(save_path, save_dir=None):
     """根据录制路径定位实际生成的 ASS 字幕文件。
@@ -623,8 +630,16 @@ class BiliBili:
             stop_event.set()
             return
 
-        if str(self.database_row_id) in context["sync_downloader_map"]:
-            context_data = context["sync_downloader_map"][str(self.database_row_id)].copy()
+        _map_key = str(self.database_row_id)
+        if _map_key in context["sync_downloader_map"]:
+            _last_ts = context.get('sync_session_last_ts', {}).get(_map_key)
+            if _last_ts is not None and _time.time() - _last_ts > _SESSION_GAP_SECONDS:
+                # 间隔超过阈值 → 判定为新的一场，丢弃旧稿件上下文（开新稿件）
+                context["sync_downloader_map"].pop(_map_key, None)
+                logger.info(f"{file_name}: 距上一场投稿已超过 {_SESSION_GAP_SECONDS // 3600} 小时，"
+                            f"判定为新场次，开新稿件（不复用旧 aid/title）")
+        if _map_key in context["sync_downloader_map"]:
+            context_data = context["sync_downloader_map"][_map_key].copy()
             context_data.pop('subtitle', None)
             videos = Data(**context_data)
 
@@ -642,6 +657,8 @@ class BiliBili:
         aid = ret['data']['aid']
         videos.aid = aid
         context['sync_downloader_map'][str(self.database_row_id)] = videos.__dict__
+        # 记录本房间最后一次成功投稿时间，供跨场追加阈值判定（见 _SESSION_GAP_SECONDS）
+        context.setdefault('sync_session_last_ts', {})[str(self.database_row_id)] = _time.time()
         logger.info(f"上传完成 {file_name} {context['sync_downloader_map'][str(self.database_row_id)] }")
 
         # 先触发分段回调：保存弹幕 XML 并生成 ASS 字幕（边录边传模式下视频不落盘，

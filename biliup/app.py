@@ -28,3 +28,6 @@ context = ContextDict()
 
 # 初始化 sync_downloader_map 用于存储同步下载器状态
 context["sync_downloader_map"] = {}
+# 每个房间最后一次成功投稿的时间戳，配合 bili_webup_sync 的跨场追加判定：
+# 间隔超过 _SESSION_GAP_SECONDS 视为新的一场，开新稿件而不复用旧 aid
+context["sync_session_last_ts"] = {}
